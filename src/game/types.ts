@@ -1,199 +1,121 @@
-export type ThreatColor = 'blue' | 'yellow' | 'black' | 'red';
+export type NodeId = string;
+export type Threat = 'botnet' | 'ransomware' | 'worm' | 'spyware';
+export type RoleId = 'patcher' | 'responder' | 'architect' | 'coordinator' | 'isolator' | 'intel';
+export type EventId = 'maintenance' | 'remote' | 'express' | 'forecast' | 'blocklist';
+export type Difficulty = 'easy' | 'normal' | 'hard';
+export type ScenarioId = 'random' | 'mirai' | 'wannacry' | 'stuxnet' | 'cloudhopper';
+export type PatchState = 'none' | 'patched' | 'eradicated';
 
-export type RoleId =
-  | 'patch_analyst'
-  | 'csirt'
-  | 'network_architect'
-  | 'soc_coordinator'
-  | 'quarantine'
-  | 'threat_researcher';
-
-export type EventType =
-  | 'maintenance_window'
-  | 'remote_access'
-  | 'express_deploy'
-  | 'predictive_analysis'
-  | 'forensic_isolation';
-
-export type Difficulty = 'standard' | 'veteran' | 'nightmare';
-
-export type TurnPhase = 'actions' | 'draw' | 'discard' | 'propagation';
-
-export type GameStatus = 'playing' | 'victory' | 'defeat';
-
-export type PatchStatus = 'undiscovered' | 'patched' | 'eradicated';
-
-export type CityId = string;
-
-export interface CityDef {
-  id: CityId;
+export interface MapNode {
+  id: NodeId;
   name: string;
-  shortName: string;
-  color: ThreatColor;
+  threat: Threat;
   x: number;
   y: number;
-  labelOffset: { dx: number; dy: number; anchor: 'start' | 'middle' | 'end' };
-  neighbors: CityId[];
+  side: 'b' | 't' | 'l' | 'r';
+  neighbors: NodeId[];
 }
 
-export interface RoleDef {
-  id: RoleId;
-  name: string;
-  classicName: string;
-  color: string;
-  badgeColor: string;
-  summary: string;
-}
+/** El id de una carta de ciudad es el de su ciudad; el de un evento, el del evento */
+export type Card = { kind: 'city'; id: NodeId } | { kind: 'event'; id: EventId } | { kind: 'zeroday'; id: string };
 
-export interface EventDef {
-  type: EventType;
-  name: string;
-  classicName: string;
-  description: string;
-}
-
-export type PlayerCard =
-  | { kind: 'city'; id: string; cityId: CityId; color: ThreatColor }
-  | { kind: 'event'; id: string; eventType: EventType }
-  | { kind: 'epidemic'; id: string };
-
-export interface PlayerState {
+export interface Player {
   id: number;
   name: string;
-  roleId: RoleId;
-  cityId: CityId;
-  hand: PlayerCard[];
-  isCpu: boolean;
-  architectSpecialUsedThisTurn: boolean;
+  role: RoleId;
+  cpu: boolean;
+  at: NodeId;
+  hand: Card[];
+  hopUsed: boolean;
+  removed: number;
+  patches: number;
 }
 
-export interface CityState {
-  cubes: Record<ThreatColor, number>;
-  hasSoc: boolean;
+export interface NodeState {
+  foci: Record<Threat, number>;
+  soc: boolean;
 }
 
-export type LogCategory =
-  | 'info'
-  | 'action'
-  | 'infection'
-  | 'outbreak'
-  | 'epidemic'
-  | 'patch'
-  | 'event'
-  | 'victory'
-  | 'defeat';
-
+export type LogKind = 'info' | 'action' | 'infection' | 'outbreak' | 'zeroday' | 'patch' | 'event';
 export interface LogEntry {
   id: number;
   turn: number;
-  category: LogCategory;
-  message: string;
-}
-
-export interface PendingEpidemic {
-  id: string;
-  step: 1 | 2 | 3; // 1 = ready to escalate, 2 = draw bottom & infect 3, 3 = reshuffle discard on top
-  newRate?: number;
-  infectedCityId?: CityId;
-  infectedColor?: ThreatColor;
-  outbreaksTriggered?: CityId[];
-  cubesPlaced?: number;
-  blockedByQuarantine?: boolean;
-  eradicated?: boolean;
-}
-
-export interface PendingDrawResolution {
-  cardsRemainingToDraw: number;
-  drawnThisPhase: PlayerCard[];
-}
-
-export interface PropagationFlash {
-  cityId: CityId;
-  color: ThreatColor;
-  isOutbreak: boolean;
-  timestamp: number;
+  kind: LogKind;
+  text: string;
 }
 
 export interface GameConfig {
-  players: Array<{
-    name: string;
-    roleId: RoleId;
-    isCpu: boolean;
-  }>;
+  players: { name: string; role: RoleId; cpu: boolean }[];
   difficulty: Difficulty;
-  scenarioId?: 'random' | 'wannacry' | 'mirai' | 'notpetya' | 'solarwinds';
-  tutorialEnabled?: boolean;
-}
-
-export interface PendingPredictiveAnalysis {
-  playerId: number;
-  cardId: string;
-  topCards: CityId[]; // index 0 = top of deck (next drawn)
+  scenario: ScenarioId;
 }
 
 export interface GameState {
-  version: number;
-  status: GameStatus;
-  defeatReason: 'outbreaks' | 'cubes' | 'deck' | null;
-  defeatColor: ThreatColor | null;
+  version: 1;
+  status: 'playing' | 'won' | 'lost';
+  lossReason: 'outbreaks' | 'foci' | 'deck' | null;
+  lossThreat: Threat | null;
   difficulty: Difficulty;
-  turnNumber: number;
-  currentPlayerIndex: number;
-  phase: TurnPhase;
-  actionsRemaining: number;
+  scenario: ScenarioId;
+  turn: number;
+  current: number;
+  phase: 'actions' | 'draw' | 'infect';
+  actionsLeft: number;
+  /** Cartas que faltan por robar en la fase de robo */
+  drawsLeft: number;
+  /** Ciudades que faltan por revelar en la fase de propagación */
+  infectLeft: number;
   outbreaks: number;
-  rateIndex: number; // 0..6 into [2,2,2,3,3,4,4]
-  cubeReserve: Record<ThreatColor, number>;
-  patches: Record<ThreatColor, PatchStatus>;
-  cities: Record<CityId, CityState>;
-  players: PlayerState[];
-  playerDeck: PlayerCard[];
-  playerDiscard: PlayerCard[];
-  infectionDeck: CityId[]; // index 0 = top of deck, last element = bottom of deck
-  infectionDiscard: CityId[];
-  removedFromGame: CityId[];
-  epidemicTopPools: CityId[][]; // stack of reshuffled discard pools sitting on top (index 0 = next pool to draw from)
-  scenarioId: 'random' | 'wannacry' | 'mirai' | 'notpetya' | 'solarwinds';
-  tutorialEnabled: boolean;
-  skipNextPropagation: boolean;
-  pendingDraw: PendingDrawResolution | null;
-  pendingEpidemic: PendingEpidemic | null;
-  pendingPredictiveAnalysis: PendingPredictiveAnalysis | null;
-  propagationCardsRemaining: number;
-  lastFlashes: PropagationFlash[];
+  rateIndex: number;
+  patches: Record<Threat, PatchState>;
+  nodes: Record<NodeId, NodeState>;
+  players: Player[];
+  deck: Card[];
+  discard: Card[];
+  /** El principio de la lista es la parte de arriba del mazo */
+  infDeck: NodeId[];
+  infDiscard: NodeId[];
+  removed: NodeId[];
+  /** Montones de ciudades que han vuelto arriba del mazo; el orden dentro de cada uno no se conoce */
+  pools: NodeId[][];
+  /** Ciudades de arriba cuyo orden conoce el equipo gracias al análisis predictivo */
+  known: NodeId[];
+  skipInfection: boolean;
+  zeroday: { step: 1 | 2; node: NodeId | null; placed: number; blocked: boolean; chain: NodeId[] } | null;
+  /** Ciudades por ordenar, y si le toca hacerlo a la CPU */
+  forecast: { cpu: boolean; nodes: NodeId[] } | null;
+  /** Ciudades afectadas por la última propagación, para resaltarlas */
+  flashes: NodeId[];
   log: LogEntry[];
   nextLogId: number;
-  stats: {
-    cubesMitigated: number;
-    outbreaksTotal: number;
-    epidemicsResolved: number;
-    socsBuilt: number;
-    eventsPlayed: number;
-    longestOutbreakChain: number;
-    peakTurn: number;
-    peakOutbreaksInTurn: number;
-    turnOutbreaksMap: Record<number, number>;
-    mitigationsByRole: Partial<Record<RoleId, number>>;
-    patchesByRole: Partial<Record<RoleId, number>>;
-    quizCorrect: number;
-    quizTotal: number;
-  };
+  stats: { removed: number; zerodays: number; socs: number; events: number; longestChain: number; quizAsked: string[]; quizRight: number };
 }
 
-export interface ActionResult {
-  state: GameState;
-  ok: boolean;
-  error?: string;
-}
+export type Travel =
+  | { by: 'link' }
+  | { by: 'soc' }
+  | { by: 'join' }
+  /** Gasta la carta del destino */
+  | { by: 'direct'; card: NodeId }
+  /** Gasta la carta de la ciudad en la que está el peón */
+  | { by: 'charter'; card: NodeId }
+  /** Salto de Arquitectura: gasta cualquier carta de ciudad */
+  | { by: 'hop'; card: NodeId };
 
-export type ActiveUiMode =
-  | { type: 'none' }
-  | { type: 'direct_flight'; cardId: string; pawnId: number }
-  | { type: 'charter_flight'; cardId: string; pawnId: number }
-  | { type: 'soc_shuttle'; pawnId: number }
-  | { type: 'architect_special'; discardCardId: string }
-  | { type: 'relocate_soc' }
-  | { type: 'coordinator_rendezvous'; pawnId: number }
-  | { type: 'event_remote_access'; cardId: string; ownerId: number; selectedPawnId: number | null }
-  | { type: 'event_express_deploy'; cardId: string; ownerId: number; relocateFrom?: CityId }
-  | { type: 'event_forensic_isolation'; cardId: string; ownerId: number };
+export type Action =
+  | { type: 'move'; pawn: number; to: NodeId; travel: Travel }
+  | { type: 'treat'; threat: Threat }
+  | { type: 'build'; replace?: NodeId }
+  | { type: 'share'; from: number; to: number; card: NodeId }
+  | { type: 'patch'; threat: Threat; cards: NodeId[]; quiz?: { id: string; right: boolean } }
+  | { type: 'end' }
+  | { type: 'draw' }
+  | { type: 'zeroday' }
+  | { type: 'infect' }
+  | { type: 'discard'; player: number; card: string }
+  | { type: 'maintenance' }
+  | { type: 'remote'; pawn: number; to: NodeId }
+  | { type: 'express'; to: NodeId; replace?: NodeId }
+  | { type: 'forecast'; cpu?: boolean }
+  | { type: 'order'; nodes: NodeId[] }
+  | { type: 'blocklist'; node: NodeId };

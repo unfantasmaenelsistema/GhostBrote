@@ -1,717 +1,341 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  CITY_MAP,
-  MAX_SOCS,
-  THREAT_COLORS,
-} from './game/data';
-import {
-  architectSpecialMove,
-  buildSoc,
-  charterFlight,
-  commitPredictiveAnalysis,
-  computeRiskHeatmap,
-  coordinatorRendezvous,
-  createInitialState,
-  developPatch,
-  directFlight,
-  discardExcessCard,
-  drawNextPlayerCard,
-  drawPropagationCard,
-  endActionsEarly,
-  executeCpuStep,
-  getActivePlayer,
-  getSocCities,
-  mitigateThreat,
-  moveAdjacent,
-  playExpressDeploy,
-  playForensicIsolation,
-  playMaintenanceWindow,
-  playRemoteAccess,
-  resolveEpidemicStep,
-  shareIntel,
-  socShuttle,
-  startPredictiveAnalysis,
-} from './game/engine';
-import {
-  ActiveUiMode,
-  CityId,
-  GameConfig,
-  GameState,
-  PlayerCard,
-  ThreatColor,
-} from './game/types';
-import { audio } from './utils/audio';
-import {
-  clearSavedGame,
-  loadMutedPreference,
-  loadSavedGame,
-  saveGame,
-  saveMutedPreference,
-} from './utils/storage';
-import { WorldMapSvg } from './components/WorldMapSvg';
-import { BoardPerimeterBar } from './components/BoardPerimeterBar';
-import { SideHud } from './components/SideHud';
-import { SetupModal } from './components/SetupModal';
-import { ThreatIntelModal } from './components/ThreatIntelModal';
-import { TutorialBar } from './components/TutorialBar';
-import {
-  DiscardViewerModal,
-  EndGameModal,
-  EpidemicModal,
-  ForensicModal,
-  PatchSelectModal,
-  PredictiveAnalysisModal,
-  RulesModal,
-} from './components/GameModals';
-import { BookOpen, Flame, GraduationCap, RotateCcw, Volume2, VolumeX } from 'lucide-react';
+import { BookOpen, Flame, House, Layers, Pause, Play, Volume2, VolumeX } from 'lucide-react';
+import { btnPrimary } from './components/Dialog';
+import { DiscardDialog, EndDialog, EventDialog, ForecastDialog, HelpDialog, PatchDialog, ReplaceDialog, ThreatDialog, ZeroDayDialog } from './components/Dialogs';
+import { SidePanel } from './components/SidePanel';
+import { ThreatIcon } from './components/ThreatShape';
+import { DEFAULT_SETUP, Setup, TitleScreen } from './components/TitleScreen';
+import { WorldMap } from './components/WorldMap';
+import { cpuAction, planTurn } from './game/ai';
+import { audio, SoundType } from './game/audio';
+import { DIFFICULTIES, MAX_FOCI, MAX_OUTBREAKS, MAX_SOCS, NODE, NODE_IDS, THREAT_INFO, THREATS } from './game/data';
+import { SCENARIOS } from './game/education';
+import { activePlayer, apply, canAct, createGame, infectionOdds, overLimit, rate, socNodes, totalFoci, waysTo } from './game/engine';
+import { loadGame, loadMuted, saveGame, saveMuted } from './game/storage';
+import type { Action, EventId, GameState, NodeId, Threat } from './game/types';
 
-const DEFAULT_CONFIG: GameConfig = {
-  difficulty: 'standard',
-  scenarioId: 'random',
-  tutorialEnabled: false,
-  players: [
-    { name: 'Elena', roleId: 'patch_analyst', isCpu: false },
-    { name: 'Marcos', roleId: 'csirt', isCpu: false },
-  ],
-};
+type Modal = { kind: 'help' } | { kind: 'end' } | { kind: 'discard' } | { kind: 'threat'; threat: Threat } | { kind: 'patch'; threat: Threat } | { kind: 'event'; event: EventId } | { kind: 'replace'; to: NodeId; express: boolean };
+/** Evento a la espera de que se elija una ciudad en el mapa */
+type Pick = { kind: 'express' } | { kind: 'remote'; pawn: number };
 
-function createPreviewState(): GameState {
-  return createInitialState(DEFAULT_CONFIG);
+const CPU_DELAY_MS = 1000;
+/** Acciones que no descubren nada oculto y, por tanto, se pueden deshacer */
+const UNDOABLE: Action['type'][] = ['move', 'treat', 'build', 'share', 'end', 'maintenance', 'remote', 'express'];
+
+function soundFor(prev: GameState, next: GameState, a: Action): SoundType {
+  if (next.status === 'won') return 'victory';
+  if (next.status === 'lost') return 'defeat';
+  if (THREATS.some((t) => next.patches[t] === 'eradicated' && prev.patches[t] !== 'eradicated')) return 'eradicate';
+  if (next.outbreaks > prev.outbreaks) return 'outbreak';
+  if (next.zeroday && !prev.zeroday) return 'epidemic';
+  const map: Partial<Record<Action['type'], SoundType>> = { move: 'move', treat: 'mitigate', build: 'soc', express: 'soc', patch: 'patch', share: 'card', draw: 'card', discard: 'card', infect: 'click', end: 'click', order: 'click' };
+  return map[a.type] ?? 'event';
 }
 
+function adviceText(s: GameState, a: Action): string {
+  const me = activePlayer(s);
+  switch (a.type) {
+    case 'move':
+      return `Consejo: ${a.pawn === me.id ? 've' : `lleva a ${s.players[a.pawn].name}`} a ${NODE[a.to].name}${'card' in a.travel ? ` gastando la carta ${NODE[a.travel.card].name}` : ''}.`;
+    case 'treat':
+      return `Consejo: limpia ${THREAT_INFO[a.threat].name} aquí.`;
+    case 'build':
+      return 'Consejo: abre un SOC aquí.';
+    case 'share':
+      return `Consejo: que ${s.players[a.from].name} entregue ${NODE[a.card].name} a ${s.players[a.to].name}.`;
+    case 'patch':
+      return `Consejo: desarrolla el parche contra ${THREAT_INFO[a.threat].name}.`;
+    default:
+      return 'Consejo: no hay nada urgente, puedes terminar tus acciones.';
+  }
+}
+
+const savedText = (s: GameState | null) => s && `Partida guardada: turno ${s.turn}, ${THREATS.filter((t) => s.patches[t] !== 'none').length} de 4 parches, dificultad ${DIFFICULTIES[s.difficulty].label.toLowerCase()}.`;
+
 export default function App() {
-  const [savedGame, setSavedGame] = useState<GameState | null>(() => loadSavedGame());
-  const [screen, setScreen] = useState<'title' | 'playing'>(() => {
-    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('autostart') === '1') {
-      return 'playing';
-    }
-    return 'title';
+  const [game, setGame] = useState<GameState | null>(null);
+  const [saved, setSaved] = useState<GameState | null>(loadGame);
+  const [setup, setSetup] = useState<Setup>(DEFAULT_SETUP);
+  const [modal, setModal] = useState<Modal | null>(null);
+  const [pick, setPick] = useState<Pick | null>(null);
+  const [selected, setSelected] = useState<NodeId | null>(null);
+  const [pawnChoice, setPawnChoice] = useState<number | null>(null);
+  const [advice, setAdvice] = useState<string | null>(null);
+  const [showRisk, setShowRisk] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [history, setHistory] = useState<GameState[]>([]);
+  const [muted, setMuted] = useState(() => {
+    const m = loadMuted();
+    audio.setMuted(m);
+    return m;
   });
-  const [lastConfig, setLastConfig] = useState<GameConfig>(DEFAULT_CONFIG);
-  const [gameState, setGameState] = useState<GameState>(() => {
-    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('autostart') === '1') {
-      return createInitialState(DEFAULT_CONFIG);
-    }
-    return createPreviewState();
-  });
-  const [muted, setMuted] = useState<boolean>(() => {
-    const pref = loadMutedPreference();
-    audio.setMuted(pref);
-    return pref;
-  });
-  const [uiMode, setUiMode] = useState<ActiveUiMode>({ type: 'none' });
-  const [controlledPawnId, setControlledPawnId] = useState<number>(0);
-  const [patchColorModal, setPatchColorModal] = useState<ThreatColor | null>(null);
-  const [intelColor, setIntelColor] = useState<ThreatColor | null>(null);
-  const [showHeatmap, setShowHeatmap] = useState<boolean>(false);
-  const [showTutorial, setShowTutorial] = useState<boolean>(false);
-  const [tutorialStep, setTutorialStep] = useState<number>(0);
-  const [showDiscard, setShowDiscard] = useState(false);
-  const [showRules, setShowRules] = useState(false);
-  const [bannerError, setBannerError] = useState<string | null>(null);
+  const gameRef = useRef<GameState | null>(null);
 
-  const riskMap = useMemo(() => computeRiskHeatmap(gameState), [gameState]);
-
-  const prevOutbreaksRef = useRef(gameState.outbreaks);
-  const prevStatusRef = useRef(gameState.status);
-  const prevPatchesRef = useRef(gameState.patches);
-  const prevEpidemicIdRef = useRef<string | null>(gameState.pendingEpidemic?.id ?? null);
-
-  // Sync document.body.dataset.state for shell consistency & testability
-  useEffect(() => {
-    if (screen === 'title') {
-      document.body.dataset.state = 'title';
-    } else if (showRules) {
-      document.body.dataset.state = 'paused';
-    } else if (gameState.status !== 'playing') {
-      document.body.dataset.state = 'gameover';
-    } else {
-      document.body.dataset.state = 'playing';
-    }
-  }, [screen, showRules, gameState.status]);
-
-  // Keep controlledPawnId synced to active player when turn changes
-  useEffect(() => {
-    if (screen !== 'playing') return;
-    const active = getActivePlayer(gameState);
-    if (active.roleId !== 'soc_coordinator') {
-      setControlledPawnId(active.id);
-    }
-  }, [gameState.currentPlayerIndex, screen]);
-
-  // Auto-save to localStorage while playing
-  useEffect(() => {
-    if (screen === 'playing') {
-      saveGame(gameState);
-      setSavedGame(gameState);
-    }
-  }, [gameState, screen]);
-
-  // Sound cues on major state transitions
-  useEffect(() => {
-    if (screen !== 'playing') return;
-
-    if (gameState.outbreaks > prevOutbreaksRef.current) {
-      audio.play('outbreak');
-    }
-    prevOutbreaksRef.current = gameState.outbreaks;
-
-    const currentEpiId = gameState.pendingEpidemic?.id ?? null;
-    if (currentEpiId && currentEpiId !== prevEpidemicIdRef.current) {
-      audio.play('epidemic');
-    }
-    prevEpidemicIdRef.current = currentEpiId;
-
-    for (const col of THREAT_COLORS) {
-      const prev = prevPatchesRef.current[col];
-      const curr = gameState.patches[col];
-      if (prev !== curr) {
-        if (curr === 'eradicated') audio.play('eradicate');
-        else if (curr === 'patched') audio.play('patch');
-      }
-    }
-    prevPatchesRef.current = { ...gameState.patches };
-
-    if (gameState.status !== prevStatusRef.current) {
-      if (gameState.status === 'victory') audio.play('victory');
-      else if (gameState.status === 'defeat') audio.play('defeat');
-    }
-    prevStatusRef.current = gameState.status;
-  }, [gameState, screen]);
-
-  // Clear inline error banner after 3.2s
-  useEffect(() => {
-    if (!bannerError) return;
-    const t = window.setTimeout(() => setBannerError(null), 3200);
-    return () => window.clearTimeout(t);
-  }, [bannerError]);
-
-  // CPU teammate automated execution loop
-  useEffect(() => {
-    if (screen !== 'playing' || gameState.status !== 'playing' || showRules) return;
-    if (gameState.pendingPredictiveAnalysis || uiMode.type !== 'none') return;
-    const actor = getActivePlayer(gameState);
-    if (!actor.isCpu) return;
-
-    const timer = window.setTimeout(() => {
-      setGameState((curr) => executeCpuStep(curr));
-    }, 520);
-    return () => window.clearTimeout(timer);
-  }, [screen, gameState, showRules, uiMode.type]);
-
-  const toggleMute = useCallback(() => {
-    setMuted((prev) => {
-      const next = !prev;
-      audio.setMuted(next);
-      saveMutedPreference(next);
-      return next;
-    });
+  const show = useCallback((s: GameState) => {
+    gameRef.current = s;
+    setGame(s);
+    saveGame(s);
   }, []);
 
-  const handleStartNew = useCallback((config: GameConfig) => {
-    if (document.activeElement instanceof HTMLElement) {
-      document.activeElement.blur();
-    }
-    const fresh = createInitialState(config);
-    prevOutbreaksRef.current = fresh.outbreaks;
-    prevStatusRef.current = fresh.status;
-    prevPatchesRef.current = { ...fresh.patches };
-    prevEpidemicIdRef.current = null;
-    setLastConfig(config);
-    setGameState(fresh);
-    setControlledPawnId(0);
-    setUiMode({ type: 'none' });
-    setPatchColorModal(null);
-    setIntelColor(null);
-    setShowTutorial(Boolean(config.tutorialEnabled));
-    setTutorialStep(0);
-    setShowDiscard(false);
-    setShowRules(false);
-    setBannerError(null);
-    setScreen('playing');
-    audio.play('soc');
-  }, []);
+  /** Único punto por el que avanza la partida: guarda, suena y anota lo que se puede deshacer */
+  const act = useCallback(
+    (a: Action) => {
+      const prev = gameRef.current;
+      const next = prev && apply(prev, a);
+      if (!prev || !next) return;
+      const byCpu = activePlayer(prev).cpu;
+      show(next);
+      audio.play(soundFor(prev, next, a));
+      setHistory((h) => (UNDOABLE.includes(a.type) && !byCpu && next.current === prev.current ? [...h, prev] : []));
+      setModal(next.status === 'playing' ? null : { kind: 'end' });
+      setPick(null);
+      setAdvice(null);
+      setSelected(null);
+      if (next.current !== prev.current) setPawnChoice(null);
+    },
+    [show]
+  );
 
-  const handleContinueSaved = useCallback(() => {
-    if (!savedGame) return;
-    if (document.activeElement instanceof HTMLElement) {
-      document.activeElement.blur();
-    }
-    prevOutbreaksRef.current = savedGame.outbreaks;
-    prevStatusRef.current = savedGame.status;
-    prevPatchesRef.current = { ...savedGame.patches };
-    prevEpidemicIdRef.current = savedGame.pendingEpidemic?.id ?? null;
-    setGameState(savedGame);
-    setControlledPawnId(getActivePlayer(savedGame).id);
-    setShowTutorial(Boolean(savedGame.tutorialEnabled));
-    setTutorialStep(0);
-    setIntelColor(null);
-    setUiMode({ type: 'none' });
-    setScreen('playing');
-    audio.play('click');
-  }, [savedGame]);
+  const open = (s: GameState) => {
+    show(s);
+    setModal(null);
+    setPick(null);
+    setSelected(null);
+    setPawnChoice(null);
+    setAdvice(null);
+    setPaused(false);
+    setHistory([]);
+    window.scrollTo(0, 0);
+  };
 
-  // Global keyboard shortcuts
+  const goHome = () => {
+    setSaved(loadGame());
+    gameRef.current = null;
+    setGame(null);
+    setModal(null);
+    window.scrollTo(0, 0);
+  };
+
+  // La CPU espera mientras haya una ventana abierta o una ciudad por elegir
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const isInput = target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA');
+    if (!game || modal || pick || paused) return;
+    const id = window.setTimeout(() => {
+      const a = cpuAction(game);
+      if (a) act(a);
+    }, CPU_DELAY_MS);
+    return () => window.clearTimeout(id);
+  }, [game, modal, pick, paused, act]);
 
-      if (screen === 'title' && !isInput && (e.key === 'Enter' || e.key === ' ')) {
-        e.preventDefault();
-        handleStartNew(lastConfig);
-        return;
-      }
-
-      if (isInput) return;
-
-      if (e.key === 'm' || e.key === 'M') {
-        toggleMute();
-      } else if (e.key === 'Escape') {
-        if (uiMode.type !== 'none') {
-          setUiMode({ type: 'none' });
-        } else if (intelColor) {
-          setIntelColor(null);
-        } else if (patchColorModal) {
-          setPatchColorModal(null);
-        } else if (showDiscard) {
-          setShowDiscard(false);
-        } else if (screen === 'playing') {
-          setShowRules((prev) => !prev);
-        }
-      } else if (e.key === '?' && screen === 'playing') {
-        setShowRules((prev) => !prev);
-      }
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      // La pregunta del parche no se puede cerrar: su ventana no tiene botón «Cerrar»
+      if (e.key !== 'Escape' || (modal && !document.querySelector('[role="dialog"] [aria-label="Cerrar"]') && modal.kind !== 'end')) return;
+      if (modal) setModal(null);
+      else if (pick) setPick(null);
+      else setSelected(null);
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [screen, lastConfig, handleStartNew, toggleMute, uiMode.type, intelColor, patchColorModal, showDiscard]);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [modal, pick]);
 
-  const applyResult = (res: { state: GameState; ok: boolean; error?: string }, sfx?: Parameters<typeof audio.play>[0]) => {
-    if (!res.ok) {
-      if (res.error) setBannerError(res.error);
-      return false;
-    }
-    setGameState(res.state);
-    setBannerError(null);
-    if (sfx) audio.play(sfx);
-    return true;
+  const me = game && activePlayer(game);
+  const human = Boolean(game && me && !me.cpu && game.status === 'playing');
+  const pawn = me ? (me.role === 'coordinator' && pawnChoice !== null ? pawnChoice : me.id) : 0;
+  const reachable = useMemo(() => {
+    if (!game) return new Set<NodeId>();
+    if (pick) return new Set(NODE_IDS.filter((id) => (pick.kind === 'express' ? !game.nodes[id].soc : game.players[pick.pawn].at !== id)));
+    if (!human || !canAct(game)) return new Set<NodeId>();
+    return new Set(NODE_IDS.filter((id) => waysTo(game, pawn, id).some((t) => !('card' in t))));
+  }, [game, human, pawn, pick]);
+  const odds = useMemo(() => (game && showRisk && game.status === 'playing' ? infectionOdds(game) : null), [game, showRisk]);
+
+  if (!game || !me) {
+    const { count, players, difficulty, scenario } = setup;
+    return <TitleScreen setup={setup} saved={savedText(saved)} onChange={setSetup} onStart={() => open(createGame({ difficulty, scenario, players: players.slice(0, count) }))} onContinue={() => saved && open(saved)} />;
+  }
+
+  const openSoc = (to: NodeId, express: boolean) => {
+    if (socNodes(game).length >= MAX_SOCS) setModal({ kind: 'replace', to, express });
+    else act(express ? { type: 'express', to } : { type: 'build' });
   };
 
-  const handleCityClick = (cityId: CityId) => {
-    if (screen !== 'playing' || gameState.status !== 'playing') return;
-    if (gameState.pendingEpidemic || gameState.pendingPredictiveAnalysis) return;
-
-    const actor = getActivePlayer(gameState);
-
-    // Handle active targeting modes first
-    if (uiMode.type === 'direct_flight') {
-      if (applyResult(directFlight(gameState, uiMode.cardId, uiMode.pawnId), 'move')) {
-        setUiMode({ type: 'none' });
-      }
+  const clickNode = (id: NodeId) => {
+    if (pick) {
+      if (!reachable.has(id)) return;
+      if (pick.kind === 'express') openSoc(id, true);
+      else act({ type: 'remote', pawn: pick.pawn, to: id });
       return;
     }
-
-    if (uiMode.type === 'charter_flight') {
-      if (applyResult(charterFlight(gameState, uiMode.cardId, cityId, uiMode.pawnId), 'move')) {
-        setUiMode({ type: 'none' });
-      }
-      return;
-    }
-
-    if (uiMode.type === 'soc_shuttle') {
-      if (applyResult(socShuttle(gameState, cityId, uiMode.pawnId), 'move')) {
-        setUiMode({ type: 'none' });
-      }
-      return;
-    }
-
-    if (uiMode.type === 'architect_special') {
-      if (applyResult(architectSpecialMove(gameState, uiMode.discardCardId, cityId), 'move')) {
-        setUiMode({ type: 'none' });
-      }
-      return;
-    }
-
-    if (uiMode.type === 'relocate_soc') {
-      if (applyResult(buildSoc(gameState, cityId), 'soc')) {
-        setUiMode({ type: 'none' });
-      }
-      return;
-    }
-
-    if (uiMode.type === 'event_remote_access') {
-      if (uiMode.selectedPawnId === null) {
-        setBannerError('Selecciona primero qué especialista mover.');
-        return;
-      }
-      if (applyResult(playRemoteAccess(gameState, uiMode.ownerId, uiMode.cardId, uiMode.selectedPawnId, cityId), 'event')) {
-        setUiMode({ type: 'none' });
-      }
-      return;
-    }
-
-    if (uiMode.type === 'event_express_deploy') {
-      const socCount = getSocCities(gameState).length;
-      if (socCount >= MAX_SOCS && !uiMode.relocateFrom) {
-        if (!gameState.cities[cityId].hasSoc) {
-          setBannerError('Haz clic primero en un SOC existente para reubicarlo.');
-          return;
-        }
-        setUiMode({ ...uiMode, relocateFrom: cityId });
-        return;
-      }
-      if (applyResult(playExpressDeploy(gameState, uiMode.ownerId, uiMode.cardId, cityId, uiMode.relocateFrom), 'soc')) {
-        setUiMode({ type: 'none' });
-      }
-      return;
-    }
-
-    // Default Phase 1 board click: move adjacent, SOC shuttle, or Coordinator rendezvous
-    if (gameState.phase !== 'actions' || actor.isCpu) return;
-    const pawn = gameState.players.find((p) => p.id === controlledPawnId) ?? actor;
-
-    if (CITY_MAP[pawn.cityId].neighbors.includes(cityId)) {
-      applyResult(moveAdjacent(gameState, cityId, pawn.id), 'move');
-      return;
-    }
-
-    if (gameState.cities[pawn.cityId].hasSoc && gameState.cities[cityId].hasSoc && pawn.cityId !== cityId) {
-      applyResult(socShuttle(gameState, cityId, pawn.id), 'move');
-      return;
-    }
-
-    if (actor.roleId === 'soc_coordinator') {
-      const targetMate = gameState.players.find((p) => p.cityId === cityId && p.id !== pawn.id);
-      if (targetMate) {
-        applyResult(coordinatorRendezvous(gameState, pawn.id, targetMate.id), 'move');
-        return;
-      }
-    }
+    const free = reachable.has(id) ? waysTo(game, pawn, id).find((t) => !('card' in t)) : undefined;
+    if (free) act({ type: 'move', pawn, to: id, travel: free });
+    else setSelected((s) => (s === id ? null : id));
   };
 
-  const handlePlayEvent = (ownerId: number, card: Extract<PlayerCard, { kind: 'event' }>) => {
-    setBannerError(null);
-    switch (card.eventType) {
-      case 'maintenance_window':
-        applyResult(playMaintenanceWindow(gameState, ownerId, card.id), 'event');
-        break;
-      case 'remote_access':
-        setUiMode({ type: 'event_remote_access', cardId: card.id, ownerId, selectedPawnId: null });
-        break;
-      case 'express_deploy':
-        setUiMode({ type: 'event_express_deploy', cardId: card.id, ownerId });
-        break;
-      case 'predictive_analysis':
-        applyResult(startPredictiveAnalysis(gameState, ownerId, card.id), 'event');
-        break;
-      case 'forensic_isolation':
-        if (gameState.infectionDiscard.length === 0) {
-          setBannerError('El descarte de infección está vacío.');
-          return;
-        }
-        setUiMode({ type: 'event_forensic_isolation', cardId: card.id, ownerId });
-        break;
-    }
-  };
+  const over = overLimit(game);
+  const headline =
+    game.status !== 'playing'
+      ? 'Partida terminada'
+      : pick
+        ? pick.kind === 'express'
+          ? 'Elige la ciudad del nuevo SOC'
+          : `Elige a qué ciudad va ${game.players[pick.pawn].name}`
+        : over && !over.cpu
+          ? `${over.name} tiene que descartar`
+          : me.cpu
+            ? `Turno de ${me.name} (CPU)`
+            : game.phase === 'actions'
+              ? `Turno de ${me.name}: elige una acción`
+              : game.phase === 'draw'
+                ? `${me.name}: roba tus cartas`
+                : `${me.name}: revela la propagación`;
 
-  const handleBuildSoc = () => {
-    if (getSocCities(gameState).length >= MAX_SOCS) {
-      setUiMode({ type: 'relocate_soc' });
-      return;
-    }
-    applyResult(buildSoc(gameState), 'soc');
-  };
-
-  const handleRequestPatch = (color: ThreatColor) => {
-    setPatchColorModal(color);
-  };
-
-  const handleOpenForensicFromEpidemic = () => {
-    for (const p of gameState.players) {
-      const card = p.hand.find((c): c is Extract<PlayerCard, { kind: 'event' }> => c.kind === 'event' && c.eventType === 'forensic_isolation');
-      if (card) {
-        setUiMode({ type: 'event_forensic_isolation', cardId: card.id, ownerId: p.id });
-        return;
-      }
-    }
-  };
+  const iconBtn = 'h-10 px-3 inline-flex items-center gap-2 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-sm';
+  const zeroday = game.zeroday && game.status === 'playing' && game.players.some((p) => !p.cpu);
+  const forecast = game.forecast && !game.forecast.cpu ? game.forecast : null;
+  const dialog = modal !== null || zeroday || forecast !== null;
+  const scenario = SCENARIOS[game.scenario];
 
   return (
-    <div className="min-h-screen w-full bg-[#060b14] text-slate-100 flex flex-col">
-      {/* Compact Game Shell Top Utility Bar */}
-      <div className="flex items-center justify-between gap-4 border-b border-[#162338] bg-[#080f1c] px-4 py-2">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <svg viewBox="0 0 28 28" className="h-6 w-6 shrink-0" aria-hidden="true">
-            <polygon points="14,2 25,8 25,20 14,26 3,20 3,8" fill="#0f1f38" stroke="#38bdf8" strokeWidth="1.8" />
-            <circle cx="14" cy="14" r="3.5" fill="#f87171" />
-          </svg>
-          <span className="font-display text-xl font-bold tracking-wide text-slate-100 whitespace-nowrap shrink-0">
-            ZERO-DAY OUTBREAK
+    <>
+      <div className="min-h-screen lg:h-screen flex flex-col" inert={dialog}>
+        <header className="border-b border-slate-800 bg-[#0a1322] px-3 py-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img src="./logo.png" alt="" className="w-10 h-10" />
+            <h1 className="font-display text-2xl font-bold hidden sm:block">GhostBrote</h1>
+            <span className="text-sm text-slate-300 whitespace-nowrap">Turno {game.turn}</span>
+            {scenario.year && <span className="text-sm text-slate-300 hidden md:inline">· {scenario.name}</span>}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button type="button" className={`${iconBtn} ${showRisk ? '!border-orange-400 !bg-orange-950' : ''}`} aria-label="Ver riesgo" aria-pressed={showRisk} title="Probabilidad de cada ciudad en la próxima propagación" onClick={() => setShowRisk((v) => !v)}>
+              <Flame className="w-4 h-4" /> <span className="hidden md:inline">Ver riesgo</span>
+            </button>
+            <button type="button" className={iconBtn} aria-label="Ayuda" onClick={() => setModal({ kind: 'help' })}>
+              <BookOpen className="w-4 h-4" /> <span className="hidden md:inline">Ayuda</span>
+            </button>
+            <button
+              type="button"
+              className={iconBtn}
+              aria-label={muted ? 'Activar sonido' : 'Silenciar'}
+              onClick={() => {
+                audio.setMuted(!muted);
+                saveMuted(!muted);
+                setMuted(!muted);
+              }}
+            >
+              {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            </button>
+            <button type="button" className={iconBtn} aria-label="Inicio" title="La partida queda guardada" onClick={goHome}>
+              <House className="w-4 h-4" /> <span className="hidden md:inline">Inicio</span>
+            </button>
+          </div>
+        </header>
+
+        <div className="border-b border-slate-800 bg-[#0a1322] px-3 py-2 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
+          <span className={game.outbreaks >= 5 ? 'text-rose-300' : ''}>
+            Brotes{' '}
+            <strong data-testid="outbreaks" className="font-mono">
+              {game.outbreaks}/{MAX_OUTBREAKS}
+            </strong>
           </span>
+          <span>
+            Propagación <strong className="font-mono">{rate(game)}</strong> por turno
+          </span>
+          <span className={game.deck.length <= 8 ? 'text-amber-300' : ''}>
+            Mazo <strong className="font-mono">{game.deck.length}</strong>
+          </span>
+          <button type="button" className="inline-flex items-center gap-1.5 underline underline-offset-2 decoration-slate-500 hover:text-white min-h-8" onClick={() => setModal({ kind: 'discard' })}>
+            <Layers className="w-4 h-4" /> Ya han salido {game.infDiscard.length}
+          </button>
+          <div className="flex flex-wrap gap-x-2 gap-y-1.5 lg:ml-auto">
+            {THREATS.map((t) => {
+              const n = totalFoci(game, t);
+              const state = game.patches[t];
+              return (
+                <button key={t} type="button" data-threat={t} onClick={() => setModal({ kind: 'threat', threat: t })} title={`Ficha de ${THREAT_INFO[t].name}`} className={`min-h-8 px-2 rounded-md border inline-flex items-center gap-1.5 hover:border-cyan-400 ${state === 'none' ? 'border-slate-700' : 'border-emerald-500'}`}>
+                  <ThreatIcon threat={t} /> {THREAT_INFO[t].name}
+                  <span className={`font-mono ${n >= MAX_FOCI - 5 ? 'text-rose-300 font-bold' : ''}`}>
+                    {n}/{MAX_FOCI}
+                  </span>
+                  {state !== 'none' && <span className="text-emerald-300">{state === 'patched' ? 'parcheado' : 'erradicado'}</span>}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-pressed={showHeatmap}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              setShowHeatmap((prev) => !prev);
+        <main className="flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,1fr)_360px]">
+          <div className="lg:min-h-0 flex flex-col">
+            <div className="flex items-center justify-between gap-3 px-3 py-2 min-h-[60px] bg-[#0c1829]">
+              <div role="status" className="min-w-0 text-sm">
+                <p className="font-semibold">{headline}</p>
+                <p className="text-slate-300">{game.log[0]?.text}</p>
+              </div>
+              <div className="flex gap-2 shrink-0">
+                {pick && (
+                  <button type="button" className={iconBtn} onClick={() => setPick(null)}>
+                    Cancelar
+                  </button>
+                )}
+                {me.cpu && game.status === 'playing' && (
+                  <button type="button" className={iconBtn} onClick={() => setPaused((v) => !v)}>
+                    {paused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />} {paused ? 'Seguir' : 'Pausar'}
+                  </button>
+                )}
+                {game.status !== 'playing' && (
+                  <button type="button" className={btnPrimary} onClick={() => setModal({ kind: 'end' })}>
+                    Ver resultado
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="h-[52vh] lg:h-auto lg:flex-1 lg:min-h-0">
+              <WorldMap game={game} reachable={reachable} selected={selected} odds={odds} onNodeClick={clickNode} />
+            </div>
+          </div>
+          <SidePanel
+            game={game}
+            human={human}
+            pawn={pawn}
+            selected={selected}
+            advice={advice}
+            canUndo={history.length > 0}
+            onPawn={setPawnChoice}
+            onSelect={(id) => (pick && id ? clickNode(id) : setSelected(id))}
+            onAct={act}
+            onBuild={() => openSoc(me.at, false)}
+            onPatch={(threat) => setModal({ kind: 'patch', threat })}
+            onEvent={(event) => game.status === 'playing' && setModal({ kind: 'event', event })}
+            onAdvice={() => setAdvice(adviceText(game, planTurn(game)))}
+            onUndo={() => {
+              show(history.at(-1)!);
+              setHistory((h) => h.slice(0, -1));
+              setAdvice(null);
+              setSelected(null);
             }}
-            aria-label={showHeatmap ? 'Ocultar mapa de calor de riesgo' : 'Mostrar mapa de calor de riesgo'}
-            title="Asistente de riesgo probabilístico"
-            className={`flex h-8 items-center gap-1.5 rounded border px-2.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-              showHeatmap
-                ? 'border-amber-400 bg-amber-500/20 text-amber-200'
-                : 'border-[#223452] bg-[#0c1628] text-slate-200 hover:border-sky-400/70'
-            }`}
-          >
-            <Flame className={`h-3.5 w-3.5 ${showHeatmap ? 'text-amber-300' : 'text-slate-300'}`} />
-            <span className="hidden md:inline">Mapa de calor</span>
-          </button>
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-pressed={showTutorial}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              setShowTutorial((prev) => !prev);
-            }}
-            aria-label={showTutorial ? 'Ocultar tutorial guiado' : 'Mostrar tutorial guiado'}
-            title="Tutorial guiado (5 pasos)"
-            className={`flex h-8 items-center gap-1.5 rounded border px-2.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-              showTutorial
-                ? 'border-sky-400 bg-sky-500/20 text-sky-200'
-                : 'border-[#223452] bg-[#0c1628] text-slate-200 hover:border-sky-400/70'
-            }`}
-          >
-            <GraduationCap className={`h-3.5 w-3.5 ${showTutorial ? 'text-sky-300' : 'text-slate-300'}`} />
-            <span className="hidden md:inline">Tutorial</span>
-          </button>
-          <button
-            type="button"
-            tabIndex={-1}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              toggleMute();
-            }}
-            aria-label={muted ? 'Activar sonido' : 'Silenciar sonido'}
-            title={muted ? 'Activar sonido (M)' : 'Silenciar sonido (M)'}
-            className="flex h-8 w-8 items-center justify-center rounded border border-[#223452] bg-[#0c1628] text-slate-200 hover:border-sky-400/70 transition-colors cursor-pointer"
-          >
-            {muted ? <VolumeX className="h-4 w-4 text-rose-300" /> : <Volume2 className="h-4 w-4 text-sky-300" />}
-          </button>
-          <button
-            type="button"
-            tabIndex={-1}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              setShowRules(true);
-            }}
-            aria-label="Reglas rápidas"
-            title="Reglas rápidas (?)"
-            className="flex h-8 w-8 items-center justify-center rounded border border-[#223452] bg-[#0c1628] text-slate-200 hover:border-sky-400/70 transition-colors cursor-pointer"
-          >
-            <BookOpen className="h-4 w-4 text-slate-200" />
-          </button>
-          <button
-            type="button"
-            tabIndex={-1}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              setScreen('title');
-            }}
-            aria-label="Volver al menú de configuración"
-            title="Nueva partida / Configurar"
-            className="flex h-8 items-center gap-1.5 rounded border border-[#223452] bg-[#0c1628] px-2.5 text-xs font-medium text-slate-200 hover:border-sky-400/70 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Inicio</span>
-          </button>
-        </div>
+          />
+        </main>
       </div>
 
-      {/* Main Board + Side HUD Layout */}
-      <main className="flex-1 w-full max-w-[1640px] mx-auto p-2.5 sm:p-3 grid grid-cols-1 xl:grid-cols-[1fr_360px] gap-2.5 items-start">
-        <section className="flex flex-col gap-2 min-w-0">
-          <BoardPerimeterBar
-            state={gameState}
-            onOpenDiscard={() => setShowDiscard(true)}
-            onOpenThreatIntel={(col) => setIntelColor(col)}
-          />
-
-          {screen === 'playing' && showTutorial && (
-            <TutorialBar
-              stepIndex={tutorialStep}
-              onChangeStep={setTutorialStep}
-              onClose={() => setShowTutorial(false)}
-            />
-          )}
-
-          {bannerError && (
-            <div
-              role="alert"
-              className="rounded border border-amber-400/70 bg-amber-950/50 px-3 py-1.5 text-xs font-medium text-amber-100"
-            >
-              {bannerError}
-            </div>
-          )}
-
-          <WorldMapSvg
-            state={gameState}
-            uiMode={uiMode}
-            controlledPawnId={controlledPawnId}
-            onCityClick={handleCityClick}
-            interactive={screen === 'playing'}
-            showHeatmap={showHeatmap}
-            riskMap={riskMap}
-          />
-
-          <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-400">
-            <span>
-              Haz clic en un nodo iluminado para moverte · Los bordes laterales conectan San Francisco ↔ Tokio / Manila y Los Ángeles ↔ Sídney.
-            </span>
-            <span className="font-mono text-[10px] text-slate-500">
-              Guardado automático localStorage · Atajos: M silenciar · Esc cancelar
-            </span>
-          </div>
-        </section>
-
-        <div className="xl:h-[calc(100vh-76px)] xl:sticky xl:top-3">
-          <SideHud
-            state={gameState}
-            uiMode={uiMode}
-            controlledPawnId={controlledPawnId}
-            onChangeControlledPawn={(pid) => {
-              if (uiMode.type === 'event_remote_access') {
-                setUiMode({ ...uiMode, selectedPawnId: pid });
-              } else {
-                setControlledPawnId(pid);
-              }
-            }}
-            onMitigate={(color) => applyResult(mitigateThreat(gameState, color), 'mitigate')}
-            onBuildSoc={handleBuildSoc}
-            onRequestPatch={handleRequestPatch}
-            onStartSocShuttle={() => setUiMode({ type: 'soc_shuttle', pawnId: controlledPawnId })}
-            onStartArchitectSpecial={(discardCardId) => setUiMode({ type: 'architect_special', discardCardId })}
-            onCoordinatorRendezvous={(pawnId, targetPlayerId) =>
-              applyResult(coordinatorRendezvous(gameState, pawnId, targetPlayerId), 'move')
-            }
-            onShareIntel={(direction, otherPlayerId, cardId) =>
-              applyResult(shareIntel(gameState, direction, otherPlayerId, cardId), 'card')
-            }
-            onStartDirectFlight={(cardId) => setUiMode({ type: 'direct_flight', cardId, pawnId: controlledPawnId })}
-            onStartCharterFlight={(cardId) => setUiMode({ type: 'charter_flight', cardId, pawnId: controlledPawnId })}
-            onPlayEvent={handlePlayEvent}
-            onDiscardCard={(playerId, cardId) => applyResult(discardExcessCard(gameState, playerId, cardId), 'card')}
-            onEndActionsEarly={() => applyResult(endActionsEarly(gameState), 'click')}
-            onDrawPlayerCard={() => applyResult(drawNextPlayerCard(gameState), 'card')}
-            onDrawPropagationCard={() => applyResult(drawPropagationCard(gameState), 'card')}
-            onCancelMode={() => setUiMode({ type: 'none' })}
-            onOpenDiscard={() => setShowDiscard(true)}
-          />
-        </div>
-      </main>
-
-      {/* Title & Setup Modal */}
-      {screen === 'title' && (
-        <SetupModal
-          hasSavedGame={Boolean(savedGame && savedGame.status === 'playing')}
-          onContinue={handleContinueSaved}
-          onStartNew={handleStartNew}
-        />
-      )}
-
-      {/* Epidemic 3-step modal (hidden temporarily while picking card for Forensic Isolation) */}
-      {screen === 'playing' &&
-        gameState.pendingEpidemic &&
-        uiMode.type !== 'event_forensic_isolation' && (
-          <EpidemicModal
-            state={gameState}
-            onAdvanceStep={() => applyResult(resolveEpidemicStep(gameState), 'click')}
-            onPlayForensic={handleOpenForensicFromEpidemic}
-          />
-        )}
-
-      {/* Predictive Analysis Reorder Modal */}
-      {screen === 'playing' && gameState.pendingPredictiveAnalysis && (
-        <PredictiveAnalysisModal
-          state={gameState}
-          onCommit={(reordered) => applyResult(commitPredictiveAnalysis(gameState, reordered), 'event')}
-          onCancel={() =>
-            setGameState((curr) => ({ ...curr, pendingPredictiveAnalysis: null }))
-          }
-        />
-      )}
-
-      {/* Forensic Isolation Modal */}
-      {screen === 'playing' && uiMode.type === 'event_forensic_isolation' && (
-        <ForensicModal
-          state={gameState}
-          onSelectCity={(cityId) => {
-            if (applyResult(playForensicIsolation(gameState, uiMode.ownerId, uiMode.cardId, cityId), 'event')) {
-              setUiMode({ type: 'none' });
-            }
-          }}
-          onCancel={() => setUiMode({ type: 'none' })}
-        />
-      )}
-
-      {/* Patch Card Picker + Optional Technical Quiz Modal */}
-      {screen === 'playing' && patchColorModal && (
-        <PatchSelectModal
-          state={gameState}
-          color={patchColorModal}
-          onConfirm={(selectedIds, quizOutcome) => {
-            if (applyResult(developPatch(gameState, patchColorModal, selectedIds, quizOutcome), 'patch')) {
-              setPatchColorModal(null);
-            }
-          }}
-          onCancel={() => setPatchColorModal(null)}
-        />
-      )}
-
-      {/* MITRE ATT&CK / NIST Tactical Intel Modal */}
-      {intelColor && (
-        <ThreatIntelModal
-          activeColor={intelColor}
-          onSelectColor={setIntelColor}
-          onClose={() => setIntelColor(null)}
-        />
-      )}
-
-      {/* Infection Discard Pile Viewer */}
-      {showDiscard && (
-        <DiscardViewerModal state={gameState} onClose={() => setShowDiscard(false)} />
-      )}
-
-      {/* Quick Rules Modal */}
-      {showRules && (
-        <RulesModal
-          onClose={() => setShowRules(false)}
-          onNewGame={() => {
-            clearSavedGame();
-            setSavedGame(null);
-            setShowRules(false);
-            setScreen('title');
+      {modal?.kind === 'help' && <HelpDialog game={game} onThreat={(threat) => setModal({ kind: 'threat', threat })} onClose={() => setModal(null)} />}
+      {modal?.kind === 'threat' && <ThreatDialog threat={modal.threat} onClose={() => setModal(null)} />}
+      {modal?.kind === 'discard' && <DiscardDialog game={game} onClose={() => setModal(null)} />}
+      {modal?.kind === 'patch' && <PatchDialog game={game} threat={modal.threat} onAct={act} onClose={() => setModal(null)} />}
+      {modal?.kind === 'event' && (
+        <EventDialog
+          game={game}
+          event={modal.event}
+          onAct={act}
+          onClose={() => setModal(null)}
+          onPickCity={(p) => {
+            setPick(p);
+            setModal(null);
           }}
         />
       )}
-
-      {/* End Game Modal (Victory / Defeat) */}
-      {screen === 'playing' && gameState.status !== 'playing' && (
-        <EndGameModal
-          state={gameState}
-          onRestart={() => handleStartNew(lastConfig)}
-          onReturnToSetup={() => {
-            clearSavedGame();
-            setSavedGame(null);
-            setScreen('title');
-          }}
-        />
-      )}
-    </div>
+      {modal?.kind === 'replace' && <ReplaceDialog game={game} onPick={(replace) => act(modal.express ? { type: 'express', to: modal.to, replace } : { type: 'build', replace })} onClose={() => setModal(null)} />}
+      {modal?.kind === 'end' && <EndDialog game={game} onInspect={() => setModal(null)} onNew={goHome} />}
+      {!modal && forecast && <ForecastDialog nodes={forecast.nodes} onAct={act} />}
+      {!modal && !forecast && zeroday && <ZeroDayDialog game={game} onAct={act} onBlocklist={() => setModal({ kind: 'event', event: 'blocklist' })} />}
+    </>
   );
 }
