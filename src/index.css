@@ -1,79 +1,68 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: "Barlow Condensed", sans-serif;
+  --font-display: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
   --font-sans: "DM Sans", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
 }
 
 @layer base {
   html,
-  body,
-  #root {
-    min-height: 100%;
-    background-color: #060b14;
+  body {
+    background-color: #070d17;
     color: #e2e8f0;
     font-family: var(--font-sans);
   }
-}
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
-}
-
-/* Custom subtle scrollbars for SOC side panels */
-.soc-scroll::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-.soc-scroll::-webkit-scrollbar-track {
-  background: #0a1220;
-}
-.soc-scroll::-webkit-scrollbar-thumb {
-  background: #1e2d45;
-  border-radius: 3px;
-}
-.soc-scroll::-webkit-scrollbar-thumb:hover {
-  background: #334b6e;
-}
-
-@keyframes soc-pulse-ring {
-  0% {
-    transform: scale(0.92);
-    opacity: 0.75;
+  button:not(:disabled),
+  a[href],
+  select {
+    cursor: pointer;
   }
-  70% {
-    transform: scale(1.6);
-    opacity: 0;
-  }
-  100% {
-    transform: scale(1.6);
-    opacity: 0;
+
+  *:focus-visible {
+    outline: 2px solid #22d3ee;
+    outline-offset: 2px;
   }
 }
 
-@keyframes outbreak-flash {
-  0%, 100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.45;
-  }
+.thin-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #334155 transparent;
 }
 
-.animate-soc-ring {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: soc-pulse-ring 2.6s ease-out infinite;
+.node:focus {
+  outline: none;
 }
 
-.animate-outbreak-flash {
-  animation: outbreak-flash 0.55s ease-in-out 3;
+.node:focus-visible > circle:first-child {
+  stroke: #fff;
+  stroke-width: 3;
+}
+
+@keyframes flash {
+  0%, 100% { opacity: 0; }
+  30%, 70% { opacity: 0.95; }
+}
+
+.flash {
+  opacity: 0;
+  animation: flash 0.9s ease-in-out 2;
+}
+
+/* Ventanas: centradas si caben y con desplazamiento si no */
+[role='dialog'] {
+  overflow-y: auto;
+  align-items: safe center;
+}
+
+[role='dialog']:focus {
+  outline: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-soc-ring,
-  .animate-outbreak-flash {
+  .flash {
     animation: none;
+    opacity: 0.8;
   }
 }
